@@ -6,14 +6,21 @@ import type {
 	CanvasGroupData,
 	CanvasTextData,
 } from 'obsidian/canvas';
-
-interface FileToProcess {
-	file: TFile
-	newFileName: string
-}
+import type { CompressionLevel } from '../settings';
 
 const ATTACHMENT_FOLDER = "attachments"
 const NOTES_FOLDER = "notes"
+
+interface FileToProcess {
+	file: TFile
+	newFileName: string;
+	depth: number;
+}
+
+export interface ExportCanvasOptions {
+	maxLinkDepth?: number;
+	compressionLevel?: CompressionLevel;
+}
 
 export interface MissingReference {
 	source: string;
@@ -31,8 +38,13 @@ export default async function export_canvas(
 	canvasRaw: string,
 	app: App,
 	canvasName: string,
-	canvasPath: string
+	canvasPath: string,
+	options: ExportCanvasOptions = {}
 ): Promise<ExportCanvasResult> {
+	// User settings
+	const maxLinkDepth = options.maxLinkDepth ?? -1;
+	const compressionLevel = options.compressionLevel ?? 6;
+
 	const visitedNotes = new Set<string>();
 	const usedNames = new Set<string>();
 	const filePathNameMapping = new Map<string, string>();
@@ -103,7 +115,7 @@ export default async function export_canvas(
 			continue;
 		}
 
-		const uniqueName = queueNote(file);
+		const uniqueName = queueNote(file, 0);
 		fileNode.file = createCanvasPaths(canvasName, uniqueName, false);
 	}
 
@@ -114,7 +126,9 @@ export default async function export_canvas(
 	}
 
 	while (filesToProcess.length > 0) {
-		const { file: current, newFileName } = filesToProcess.pop()!
+		const next = filesToProcess.shift();
+		if (!next) break;
+		const { file: current, newFileName, depth } = next;
 
 		if (visitedNotes.has(current.path)) continue
 		visitedNotes.add(current.path)
@@ -135,7 +149,9 @@ export default async function export_canvas(
 				continue;
 			}
 
-			const relativePath = await bundleReferencedFile(target, "note");
+			const relativePath = await bundleReferencedFile(target, "note", depth + 1);
+			if (!relativePath) continue;
+
 			replacements.push({
 				start: ref.position.start.offset,
 				end: ref.position.end.offset,
@@ -169,7 +185,9 @@ export default async function export_canvas(
 					continue;
 				}
 
-				const relativePath = await bundleReferencedFile(target, "note");
+				const relativePath = await bundleReferencedFile(target, "note", depth + 1);
+				if (!relativePath) continue;
+
 				const rewritten = rewriteLink(fmLink.original, relativePath, subpath);
 				frontmatter = frontmatter.replace(fmLink.original, () => rewritten);
 			}
@@ -193,7 +211,8 @@ export default async function export_canvas(
 		zipEntries[`${canvasName}/_missing-links.txt`] = strToU8(report);
 	}
 
-	const zipData = await zipAsync(zipEntries, 6);
+	const zipData = await zipAsync(zipEntries, compressionLevel);
+
 	return {
 		zipData,
 		notesCount: visitedNotes.size,
@@ -232,22 +251,32 @@ export default async function export_canvas(
 		return candidate;
 	}
 
-	function queueNote(file: TFile): string {
+	function queueNote(file: TFile, depth: number): string {
 		const existing = filePathNameMapping.get(file.path);
 		if (existing) return existing;
 
 		const uniqueName = getUniqueName(file.name, NOTES_FOLDER);
 		filePathNameMapping.set(file.path, uniqueName);
-		filesToProcess.push({ file, newFileName: uniqueName });
+		filesToProcess.push({ file, newFileName: uniqueName, depth });
 		return uniqueName;
 	}
 
 	async function bundleReferencedFile(
 		file: TFile,
-		context: "note" | "canvas-text"
-	): Promise<string> {
+		context: "note" | "canvas-text",
+		nextDepth: number
+	): Promise<string | null> {
 		if (isMarkdownFile(file.name)) {
-			const uniqueName = queueNote(file);
+			const existing = filePathNameMapping.get(file.path);
+			if (existing) {
+				return context === "note" ? existing : `${NOTES_FOLDER}/${existing}`;
+			}
+
+			if (maxLinkDepth !== -1 && nextDepth > maxLinkDepth) {
+				return null;
+			}
+
+			const uniqueName = queueNote(file, nextDepth);
 			return context === "note" ? uniqueName : `${NOTES_FOLDER}/${uniqueName}`;
 		}
 
@@ -281,7 +310,9 @@ export default async function export_canvas(
 				continue;
 			}
 
-			const relativePath = await bundleReferencedFile(target, "canvas-text");
+			const relativePath = await bundleReferencedFile(target, "canvas-text", 0);
+			if (!relativePath) continue;
+
 			const start = match.index ?? 0;
 			replacements.push({
 				start,
