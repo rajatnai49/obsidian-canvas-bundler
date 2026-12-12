@@ -12,8 +12,7 @@ const NOTES_FOLDER = "notes"
 
 export default async function export_canvas(canvasRaw: string, app: App, canvasName: string, destinationFolder?: string) {
 	const visitedNotes = new Set<string>();
-	const nameCounter = new Map<string, number>();
-
+	const usedNames = new Set<string>();
 	const filePathNameMapping = new Map<string, string>();
 
 	const canvasObjectData = JSON.parse(canvasRaw) as CanvasData
@@ -73,7 +72,7 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 
 		let uniqueName = filePathNameMapping.get(file.path)
 		if (!uniqueName) {
-			uniqueName = getUniqueName(file.name)
+			uniqueName = getUniqueName(file.name, NOTES_FOLDER)
 			filePathNameMapping.set(file.path, uniqueName)
 			filesToProcess.push({
 				file: file,
@@ -104,7 +103,7 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 
 			let uniqueName = filePathNameMapping.get(linkedFile.path)
 			if (!uniqueName) {
-				uniqueName = getUniqueName(linkedFile.name)
+				uniqueName = getUniqueName(linkedFile.name, NOTES_FOLDER)
 				filePathNameMapping.set(linkedFile.path, uniqueName)
 				filesToProcess.push({
 					file: linkedFile,
@@ -128,7 +127,7 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 			if (isMarkdownFile(file.name)) {
 				let uniqueName = filePathNameMapping.get(file.path)
 				if (!uniqueName) {
-					uniqueName = getUniqueName(file.name)
+					uniqueName = getUniqueName(file.name, NOTES_FOLDER)
 					filePathNameMapping.set(file.path, uniqueName)
 					filesToProcess.push({
 						file,
@@ -157,10 +156,12 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 				data.slice(replacement.end)
 		}
 
-		zipEntries[`${NOTES_FOLDER}/${newFileName}`] = strToU8(data)
+		zipEntries[`${canvasName}/${NOTES_FOLDER}/${newFileName}`] = strToU8(data);
 	}
 
-	zipEntries[`${canvasName}.canvas`] = strToU8(JSON.stringify(canvasObjectData))
+	zipEntries[`${canvasName}/${canvasName}.canvas`] = strToU8(
+		JSON.stringify(canvasObjectData, null, "\t")
+	);
 
 	try {
 		const zipped = zipSync(zipEntries, { level: 6 })
@@ -182,51 +183,38 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 
 
 	async function addAttachment(file: TFile): Promise<string> {
-		const existing = filePathNameMapping.get(file.path)
+		const existing = filePathNameMapping.get(file.path);
 		if (existing) return existing;
 
-		const uniqueName = getUniqueName(file.name)
-		const buffer = await app.vault.readBinary(file)
-		zipEntries[`${ATTACHMENT_FOLDER}/${uniqueName}`] = new Uint8Array(buffer)
-		filePathNameMapping.set(file.path, uniqueName)
+		const uniqueName = getUniqueName(file.name, ATTACHMENT_FOLDER);
+		const buffer = await app.vault.readBinary(file);
+		zipEntries[`${canvasName}/${ATTACHMENT_FOLDER}/${uniqueName}`] = new Uint8Array(buffer);
+		filePathNameMapping.set(file.path, uniqueName);
 
-		return uniqueName
+		return uniqueName;
 	}
 
-	function getUniqueName(fileName: string): string {
-		const currentValue = nameCounter.get(fileName);
+	function getUniqueName(fileName: string, folder: string): string {
+		const dotIndex = fileName.lastIndexOf(".");
+		const hasExt = dotIndex > 0;
+		const stem = hasExt ? fileName.slice(0, dotIndex) : fileName;
+		const ext = hasExt ? fileName.slice(dotIndex) : "";
 
-		if (currentValue === undefined) {
-			nameCounter.set(fileName, 2);
-			return fileName;
+		let candidate = fileName;
+		let counter = 2;
+
+		while (usedNames.has(`${folder}/${candidate.toLowerCase()}`)) {
+			candidate = `${stem}-${counter}${ext}`;
+			counter += 1;
 		}
 
-		nameCounter.set(fileName, currentValue + 1);
-
-		const dotIndex = fileName.indexOf(".");
-
-		if (dotIndex === -1) {
-			return `${fileName}-${currentValue}`;
-		}
-
-		return `${fileName.slice(0, dotIndex)}-${currentValue}${fileName.slice(dotIndex)}`;
-	}
-
-	function getAvailableZipPath(baseName: string): string {
-		let counter = 1
-		let zipPath = `${baseName}.zip`
-
-		while (app.vault.getAbstractFileByPath(zipPath)) {
-			counter += 1
-			zipPath = `${baseName}-${counter}.zip`
-		}
-
-		return zipPath
+		usedNames.add(`${folder}/${candidate.toLowerCase()}`);
+		return candidate;
 	}
 }
 
 function isMarkdownFile(filename: string): boolean {
-	return filename.slice(filename.lastIndexOf('.') + 1).toLowerCase() === "md"
+	return filename.toLowerCase().endsWith(".md");
 }
 
 function createCanvasPaths(canvasName: string, fileName: string, isAttachment: boolean): string {
@@ -254,4 +242,3 @@ function rewriteLink(original: string, newPath: string): string {
 
 	return original
 }
-
