@@ -1,4 +1,4 @@
-import { strToU8, zipSync, type Zippable } from 'fflate';
+import { strToU8, zip, type Zippable } from 'fflate';
 import { App, TFile } from 'obsidian';
 import type { CanvasData, CanvasFileData, CanvasGroupData } from 'obsidian/canvas'
 
@@ -10,7 +10,7 @@ interface FileToProcess {
 const ATTACHMENT_FOLDER = "attachments"
 const NOTES_FOLDER = "notes"
 
-export default async function export_canvas(canvasRaw: string, app: App, canvasName: string, destinationFolder?: string) {
+export default async function export_canvas(canvasRaw: string, app: App, canvasName: string): Promise<Uint8Array> {
 	const visitedNotes = new Set<string>();
 	const usedNames = new Set<string>();
 	const filePathNameMapping = new Map<string, string>();
@@ -163,24 +163,7 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 		JSON.stringify(canvasObjectData, null, "\t")
 	);
 
-	try {
-		const zipped = zipSync(zipEntries, { level: 6 })
-		const zipPath = destinationFolder
-			? `${destinationFolder}/${canvasName}.zip`
-			: `${canvasName}.zip`
-
-		const existing = app.vault.getAbstractFileByPath(zipPath)
-		if (existing instanceof TFile) {
-			await app.vault.modifyBinary(existing, zipped)
-		} else {
-			await app.vault.createBinary(zipPath, zipped)
-		}
-	}
-	catch (err) {
-		console.error("Canvas Export error to write zip: ", err)
-		throw err
-	}
-
+	return await zipAsync(zipEntries, 6);
 
 	async function addAttachment(file: TFile): Promise<string> {
 		const existing = filePathNameMapping.get(file.path);
@@ -241,4 +224,19 @@ function rewriteLink(original: string, newPath: string): string {
 	}
 
 	return original
+}
+
+function zipAsync(
+	entries: Zippable,
+	level: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 = 6
+): Promise<Uint8Array> {
+	return new Promise((resolve, reject) => {
+		zip(entries, { level }, (err, data) => {
+			if (err) {
+				reject(err);
+			} else {
+				resolve(data);
+			}
+		});
+	});
 }

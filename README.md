@@ -13,16 +13,8 @@ Canvas Bundle exports an Obsidian canvas and its connected files into a portable
 
 ## Usage
 
-1. Open a canvas file in Obsidian.
-2. Open the command palette.
-3. Run **Canvas Bundle: Export canvas as zip**.
-4. Find the generated `.zip` file in your vault root.
-
-The zip contains:
-
-- `<canvas-name>.canvas`
-- `notes/`
-- `attachments/`
+1. Running `Canvas Bundle: Export canvas as zip` opens a Save As dialog so you can save the .zip anywhere on your machine.
+2. Extracting <canvasName>.zip creates a single <canvasName>/ folder (<canvasName>.canvas, notes/, attachments/) ready to drop into the root of an Obsidian vault without breaking links.
 
 ## Limitations
 
