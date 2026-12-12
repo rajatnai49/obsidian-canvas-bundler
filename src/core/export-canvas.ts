@@ -1,6 +1,11 @@
 import { strToU8, zip, type Zippable } from 'fflate';
-import { App, TFile } from 'obsidian';
-import type { CanvasData, CanvasFileData, CanvasGroupData } from 'obsidian/canvas'
+import { App, parseLinktext, TFile } from 'obsidian';
+import type {
+	CanvasData,
+	CanvasFileData,
+	CanvasGroupData,
+	CanvasTextData,
+} from 'obsidian/canvas';
 
 interface FileToProcess {
 	file: TFile
@@ -10,7 +15,12 @@ interface FileToProcess {
 const ATTACHMENT_FOLDER = "attachments"
 const NOTES_FOLDER = "notes"
 
-export default async function export_canvas(canvasRaw: string, app: App, canvasName: string): Promise<Uint8Array> {
+export default async function export_canvas(
+	canvasRaw: string,
+	app: App,
+	canvasName: string,
+	canvasPath: string
+): Promise<Uint8Array> {
 	const visitedNotes = new Set<string>();
 	const usedNames = new Set<string>();
 	const filePathNameMapping = new Map<string, string>();
@@ -21,6 +31,7 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 	let canvasFileNodes: CanvasFileData[] = [];
 	let canvasAttachmentNodes: CanvasFileData[] = [];
 	let canvasGroupNodes: CanvasGroupData[] = [];
+	const canvasTextNodes: CanvasTextData[] = [];
 
 	nodes.forEach((node) => {
 		if (node.type == "file" && isMarkdownFile(node.file)) {
@@ -29,6 +40,8 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 			canvasAttachmentNodes.push(node)
 		} else if (node.type == "group") {
 			canvasGroupNodes.push(node)
+		} else if (node.type === "text") {
+			canvasTextNodes.push(node);
 		}
 	})
 
@@ -66,21 +79,18 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 	let filesToProcess: FileToProcess[] = []
 
 	// Files directly inside of the Canvas
-	for (let fileNode of canvasFileNodes) {
-		let file = app.vault.getFileByPath(fileNode.file)
-		if (!(file instanceof TFile)) continue
+	for (const fileNode of canvasFileNodes) {
+		const file = app.vault.getFileByPath(fileNode.file);
+		if (!(file instanceof TFile)) continue;
 
-		let uniqueName = filePathNameMapping.get(file.path)
-		if (!uniqueName) {
-			uniqueName = getUniqueName(file.name, NOTES_FOLDER)
-			filePathNameMapping.set(file.path, uniqueName)
-			filesToProcess.push({
-				file: file,
-				newFileName: uniqueName
-			})
-		}
+		const uniqueName = queueNote(file);
+		fileNode.file = createCanvasPaths(canvasName, uniqueName, false);
+	}
 
-		fileNode.file = createCanvasPaths(canvasName, uniqueName, false)
+	// Handles links and embeds inside Canvas Text Nodes
+	for (const textNode of canvasTextNodes) {
+		if (!textNode.text) continue;
+		textNode.text = await rewriteCanvasText(textNode.text);
 	}
 
 	while (filesToProcess.length > 0) {
@@ -91,69 +101,54 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 
 		let data = await app.vault.read(current)
 
-		const cache = app.metadataCache.getFileCache(current)
-		const links = cache?.links ?? []
-		const embeds = cache?.embeds ?? []
+		const cache = app.metadataCache.getFileCache(current);
+		const bodyRefs = [...(cache?.links ?? []), ...(cache?.embeds ?? [])];
+		const replacements: { start: number; end: number; text: string }[] = [];
 
-		const replacements: { start: number, end: number, text: string }[] = []
+		for (const ref of bodyRefs) {
+			const { path: linkpath, subpath } = parseLinktext(ref.link);
+			if (!linkpath) continue; // Same-file heading/block link
 
-		for (const link of links) {
-			const linkedFile = app.metadataCache.getFirstLinkpathDest(link.link, current.path)
-			if (!(linkedFile instanceof TFile)) continue;
+			const target = app.metadataCache.getFirstLinkpathDest(linkpath, current.path);
+			if (!(target instanceof TFile)) continue;
 
-			let uniqueName = filePathNameMapping.get(linkedFile.path)
-			if (!uniqueName) {
-				uniqueName = getUniqueName(linkedFile.name, NOTES_FOLDER)
-				filePathNameMapping.set(linkedFile.path, uniqueName)
-				filesToProcess.push({
-					file: linkedFile,
-					newFileName: uniqueName
-				})
-			}
-
+			const relativePath = await bundleReferencedFile(target, "note");
 			replacements.push({
-				start: link.position.start.offset,
-				end: link.position.end.offset,
-				text: rewriteLink(link.original, uniqueName)
-			})
+				start: ref.position.start.offset,
+				end: ref.position.end.offset,
+				text: rewriteLink(ref.original, relativePath, subpath),
+			});
 		}
 
-		for (const embed of embeds) {
-			const file = app.metadataCache.getFirstLinkpathDest(embed.link, current.path)
-			if (!(file instanceof TFile)) continue;
-
-			let relativePath: string
-
-			if (isMarkdownFile(file.name)) {
-				let uniqueName = filePathNameMapping.get(file.path)
-				if (!uniqueName) {
-					uniqueName = getUniqueName(file.name, NOTES_FOLDER)
-					filePathNameMapping.set(file.path, uniqueName)
-					filesToProcess.push({
-						file,
-						newFileName: uniqueName
-					})
-				}
-				relativePath = uniqueName
-			} else {
-				const uniqueName = await addAttachment(file)
-				relativePath = `../${ATTACHMENT_FOLDER}/${uniqueName}`
-			}
-
-			replacements.push({
-				start: embed.position.start.offset,
-				end: embed.position.end.offset,
-				text: rewriteLink(embed.original, relativePath)
-			})
-		}
-
-		// Replacement from back to front to keep offset safe
-		replacements.sort((a, b) => b.start - a.start)
+		// Apply body replacements back-to-front first so frontmatter edits never shift offsets
+		replacements.sort((a, b) => b.start - a.start);
 		for (const replacement of replacements) {
 			data =
 				data.slice(0, replacement.start) +
 				replacement.text +
-				data.slice(replacement.end)
+				data.slice(replacement.end);
+		}
+
+		// Rewrite links stored in YAML frontmatter (Properties)
+		const fmLinks = cache?.frontmatterLinks ?? [];
+		const fmPos = cache?.frontmatterPosition;
+		if (fmLinks.length > 0 && fmPos) {
+			let frontmatter = data.slice(0, fmPos.end.offset);
+			const body = data.slice(fmPos.end.offset);
+
+			for (const fmLink of fmLinks) {
+				const { path: linkpath, subpath } = parseLinktext(fmLink.link);
+				if (!linkpath) continue;
+
+				const target = app.metadataCache.getFirstLinkpathDest(linkpath, current.path);
+				if (!(target instanceof TFile)) continue;
+
+				const relativePath = await bundleReferencedFile(target, "note");
+				const rewritten = rewriteLink(fmLink.original, relativePath, subpath);
+				frontmatter = frontmatter.replace(fmLink.original, () => rewritten);
+			}
+
+			data = frontmatter + body;
 		}
 
 		zipEntries[`${canvasName}/${NOTES_FOLDER}/${newFileName}`] = strToU8(data);
@@ -194,6 +189,72 @@ export default async function export_canvas(canvasRaw: string, app: App, canvasN
 		usedNames.add(`${folder}/${candidate.toLowerCase()}`);
 		return candidate;
 	}
+
+	function queueNote(file: TFile): string {
+		const existing = filePathNameMapping.get(file.path);
+		if (existing) return existing;
+
+		const uniqueName = getUniqueName(file.name, NOTES_FOLDER);
+		filePathNameMapping.set(file.path, uniqueName);
+		filesToProcess.push({ file, newFileName: uniqueName });
+		return uniqueName;
+	}
+
+	async function bundleReferencedFile(
+		file: TFile,
+		context: "note" | "canvas-text"
+	): Promise<string> {
+		if (isMarkdownFile(file.name)) {
+			const uniqueName = queueNote(file);
+			return context === "note" ? uniqueName : `${NOTES_FOLDER}/${uniqueName}`;
+		}
+
+		const uniqueName = await addAttachment(file);
+		return context === "note"
+			? `../${ATTACHMENT_FOLDER}/${uniqueName}`
+			: `${ATTACHMENT_FOLDER}/${uniqueName}`;
+	}
+
+	async function rewriteCanvasText(text: string): Promise<string> {
+		// Match fenced code blocks, inline code, wikilinks, or markdown links in one pass
+		const tokenRegex =
+			/```[\s\S]*?```|`[^`\n]+`|(!?\[\[[^\]\n]+\]\])|(!?\[[^\]\n]*\]\([^)\n]+\))/g;
+		const replacements: { start: number; end: number; text: string }[] = [];
+
+		for (const match of text.matchAll(tokenRegex)) {
+			const original = match[0];
+			const isWiki = Boolean(match[1]);
+			const isMd = Boolean(match[2]);
+			if (!isWiki && !isMd) continue; // Skip code blocks / inline code
+
+			const rawTarget = extractLinkTarget(original, isWiki);
+			if (!rawTarget || /^[a-z][a-z0-9+.-]*:/i.test(rawTarget)) continue; // Skip external URLs
+
+			const { path: linkpath, subpath } = parseLinktext(rawTarget);
+			if (!linkpath) continue;
+
+			const target = app.metadataCache.getFirstLinkpathDest(linkpath, canvasPath);
+			if (!(target instanceof TFile)) continue;
+
+			const relativePath = await bundleReferencedFile(target, "canvas-text");
+			const start = match.index ?? 0;
+			replacements.push({
+				start,
+				end: start + original.length,
+				text: rewriteLink(original, relativePath, subpath),
+			});
+		}
+
+		let result = text;
+		replacements.sort((a, b) => b.start - a.start);
+		for (const replacement of replacements) {
+			result =
+				result.slice(0, replacement.start) +
+				replacement.text +
+				result.slice(replacement.end);
+		}
+		return result;
+	}
 }
 
 function isMarkdownFile(filename: string): boolean {
@@ -205,25 +266,53 @@ function createCanvasPaths(canvasName: string, fileName: string, isAttachment: b
 	return `${canvasName}/${folder}/${fileName}`
 }
 
-function rewriteLink(original: string, newPath: string): string {
-	const isWikiEmbed = original.startsWith("![[")
-	const isWiki = original.startsWith("[[") || isWikiEmbed
+function extractLinkTarget(original: string, isWiki: boolean): string {
+	if (isWiki) {
+		const openLen = original.startsWith("![[") ? 3 : 2;
+		const inner = original.slice(openLen, -2);
+		const pipeIndex = inner.indexOf("|");
+		return (pipeIndex !== -1 ? inner.slice(0, pipeIndex) : inner).trim();
+	}
+
+	const mdMatch = original.match(/^!?\[[^\]]*\]\((.+?)\)$/);
+	const matchedTarget = mdMatch?.[1];
+	if (!matchedTarget) return "";
+
+	let target = matchedTarget.trim();
+	if (target.startsWith("<") && target.endsWith(">")) {
+		target = target.slice(1, -1);
+	}
+	return safeDecodeURI(target);
+}
+
+function rewriteLink(original: string, newPath: string, subpath = ""): string {
+	const isWikiEmbed = original.startsWith("![[");
+	const isWiki = original.startsWith("[[") || isWikiEmbed;
 
 	if (isWiki) {
-		const open = isWikiEmbed ? "![[" : "[["
-		const inner = original.slice(open.length, -2)
-		const pipeIndex = inner.indexOf("|")
-		const alias = pipeIndex !== -1 ? inner.slice(pipeIndex) : ""
-		return `${open}${newPath}${alias}]]`
+		const open = isWikiEmbed ? "![[" : "[[";
+		const inner = original.slice(open.length, -2);
+		const pipeIndex = inner.indexOf("|");
+		const alias = pipeIndex !== -1 ? inner.slice(pipeIndex) : "";
+		return `${open}${newPath}${subpath}${alias}]]`;
 	}
 
-	const mdMatch = original.match(/^(!?\[[^\]]*\]\()(.+?)(\))$/)
-	if (mdMatch) {
-		const [, prefix, , suffix] = mdMatch
-		return `${prefix}${encodeURI(newPath)}${suffix}`
+	const mdMatch = original.match(/^(!?\[[^\]]*\]\()(.+?)(\))$/);
+	if (mdMatch?.[1] !== undefined && mdMatch[3] !== undefined) {
+		const encodedTarget =
+			encodeURI(newPath) + (subpath ? encodeURI(safeDecodeURI(subpath)) : "");
+		return `${mdMatch[1]}${encodedTarget}${mdMatch[3]}`;
 	}
 
-	return original
+	return original;
+}
+
+function safeDecodeURI(value: string): string {
+	try {
+		return decodeURI(value);
+	} catch {
+		return value;
+	}
 }
 
 function zipAsync(
@@ -240,3 +329,5 @@ function zipAsync(
 		});
 	});
 }
+
+

@@ -25,7 +25,7 @@ export default class CanvasBundlePlugin extends Plugin {
 					}
 
 					const content = await this.app.vault.read(file);
-					const zipped = await export_canvas(content, this.app, file.basename);
+					const zipped = await export_canvas(content, this.app, file.basename, file.path);
 
 					if (pick.status === "selected") {
 						await writeZipToHandle(pick.handle, zipped);
