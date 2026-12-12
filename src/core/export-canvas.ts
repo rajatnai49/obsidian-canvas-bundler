@@ -15,15 +15,32 @@ interface FileToProcess {
 const ATTACHMENT_FOLDER = "attachments"
 const NOTES_FOLDER = "notes"
 
+export interface MissingReference {
+	source: string;
+	target: string;
+}
+
+export interface ExportCanvasResult {
+	zipData: Uint8Array;
+	notesCount: number;
+	attachmentsCount: number;
+	missing: MissingReference[];
+}
+
 export default async function export_canvas(
 	canvasRaw: string,
 	app: App,
 	canvasName: string,
 	canvasPath: string
-): Promise<Uint8Array> {
+): Promise<ExportCanvasResult> {
 	const visitedNotes = new Set<string>();
 	const usedNames = new Set<string>();
 	const filePathNameMapping = new Map<string, string>();
+
+	// For export summary
+	const missing: MissingReference[] = [];
+	const seenMissing = new Set<string>();
+	let attachmentsCount = 0;
 
 	const canvasObjectData = JSON.parse(canvasRaw) as CanvasData
 	const nodes = canvasObjectData.nodes
@@ -51,7 +68,7 @@ export default async function export_canvas(
 	for (let attachmentNode of canvasAttachmentNodes) {
 		const file = app.vault.getFileByPath(attachmentNode.file)
 		if (!(file instanceof TFile)) {
-			// TODO: Handle error
+			recordMissing(canvasPath, attachmentNode.file);
 			continue
 		}
 		const uniqueName = await addAttachment(file)
@@ -66,7 +83,7 @@ export default async function export_canvas(
 
 		const file = app.vault.getFileByPath(bgImage)
 		if (!(file instanceof TFile)) {
-			// TODO: Handle error
+			recordMissing(canvasPath, bgImage);
 			continue
 		}
 
@@ -81,7 +98,10 @@ export default async function export_canvas(
 	// Files directly inside of the Canvas
 	for (const fileNode of canvasFileNodes) {
 		const file = app.vault.getFileByPath(fileNode.file);
-		if (!(file instanceof TFile)) continue;
+		if (!(file instanceof TFile)) {
+			recordMissing(canvasPath, fileNode.file);
+			continue;
+		}
 
 		const uniqueName = queueNote(file);
 		fileNode.file = createCanvasPaths(canvasName, uniqueName, false);
@@ -110,7 +130,10 @@ export default async function export_canvas(
 			if (!linkpath) continue; // Same-file heading/block link
 
 			const target = app.metadataCache.getFirstLinkpathDest(linkpath, current.path);
-			if (!(target instanceof TFile)) continue;
+			if (!(target instanceof TFile)) {
+				recordMissing(current.path, linkpath);
+				continue;
+			}
 
 			const relativePath = await bundleReferencedFile(target, "note");
 			replacements.push({
@@ -141,7 +164,10 @@ export default async function export_canvas(
 				if (!linkpath) continue;
 
 				const target = app.metadataCache.getFirstLinkpathDest(linkpath, current.path);
-				if (!(target instanceof TFile)) continue;
+				if (!(target instanceof TFile)) {
+					recordMissing(current.path, linkpath);
+					continue;
+				}
 
 				const relativePath = await bundleReferencedFile(target, "note");
 				const rewritten = rewriteLink(fmLink.original, relativePath, subpath);
@@ -158,7 +184,22 @@ export default async function export_canvas(
 		JSON.stringify(canvasObjectData, null, "\t")
 	);
 
-	return await zipAsync(zipEntries, 6);
+	if (missing.length > 0) {
+		const report = [
+			`Missing or unresolved files skipped during export of "${canvasName}.canvas":`,
+			"",
+			...missing.map((item) => `- ${item.target} (referenced in ${item.source})`),
+		].join("\n");
+		zipEntries[`${canvasName}/_missing-links.txt`] = strToU8(report);
+	}
+
+	const zipData = await zipAsync(zipEntries, 6);
+	return {
+		zipData,
+		notesCount: visitedNotes.size,
+		attachmentsCount,
+		missing,
+	};
 
 	async function addAttachment(file: TFile): Promise<string> {
 		const existing = filePathNameMapping.get(file.path);
@@ -168,6 +209,7 @@ export default async function export_canvas(
 		const buffer = await app.vault.readBinary(file);
 		zipEntries[`${canvasName}/${ATTACHMENT_FOLDER}/${uniqueName}`] = new Uint8Array(buffer);
 		filePathNameMapping.set(file.path, uniqueName);
+		attachmentsCount += 1;
 
 		return uniqueName;
 	}
@@ -234,7 +276,10 @@ export default async function export_canvas(
 			if (!linkpath) continue;
 
 			const target = app.metadataCache.getFirstLinkpathDest(linkpath, canvasPath);
-			if (!(target instanceof TFile)) continue;
+			if (!(target instanceof TFile)) {
+				recordMissing(canvasPath, linkpath);
+				continue;
+			}
 
 			const relativePath = await bundleReferencedFile(target, "canvas-text");
 			const start = match.index ?? 0;
@@ -254,6 +299,13 @@ export default async function export_canvas(
 				result.slice(replacement.end);
 		}
 		return result;
+	}
+
+	function recordMissing(source: string, target: string): void {
+		const key = `${source}\0${target}`;
+		if (seenMissing.has(key)) return;
+		seenMissing.add(key);
+		missing.push({ source, target });
 	}
 }
 

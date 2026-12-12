@@ -25,15 +25,24 @@ export default class CanvasBundlePlugin extends Plugin {
 					}
 
 					const content = await this.app.vault.read(file);
-					const zipped = await export_canvas(content, this.app, file.basename, file.path);
+					const result = await export_canvas(content, this.app, file.basename, file.path);
 
 					if (pick.status === "selected") {
-						await writeZipToHandle(pick.handle, zipped);
+						await writeZipToHandle(pick.handle, result.zipData);
 					} else {
-						downloadZipFallback(file.basename, zipped);
+						downloadZipFallback(file.basename, result.zipData);
 					}
 
-					new Notice("Canvas bundle exported.");
+					const summary = `Exported ${result.notesCount} note(s), ${result.attachmentsCount} attachment(s)`;
+					if (result.missing.length > 0) {
+						console.warn("Canvas Bundle skipped missing files:", result.missing);
+						new Notice(
+							`${summary}. Skipped ${result.missing.length} missing file(s) — see _missing-links.txt.`,
+							8000
+						);
+					} else {
+						new Notice(`${summary}.`);
+					}
 				} catch (error) {
 					console.error("Failed to export canvas bundle:", error);
 					new Notice("Failed to export canvas bundle.");
