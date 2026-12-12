@@ -7,9 +7,15 @@ import type {
 	CanvasTextData,
 } from 'obsidian/canvas';
 import type { CompressionLevel } from '../settings';
-
-const ATTACHMENT_FOLDER = "attachments"
-const NOTES_FOLDER = "notes"
+import {
+	ATTACHMENT_FOLDER,
+	NOTES_FOLDER,
+	createCanvasPaths,
+	extractLinkTarget,
+	getUniqueName,
+	isMarkdownFile,
+	rewriteLink,
+} from './bundle-utils';
 
 interface FileToProcess {
 	file: TFile
@@ -224,7 +230,7 @@ export default async function export_canvas(
 		const existing = filePathNameMapping.get(file.path);
 		if (existing) return existing;
 
-		const uniqueName = getUniqueName(file.name, ATTACHMENT_FOLDER);
+		const uniqueName = getUniqueName(file.name, ATTACHMENT_FOLDER, usedNames);
 		const buffer = await app.vault.readBinary(file);
 		zipEntries[`${canvasName}/${ATTACHMENT_FOLDER}/${uniqueName}`] = new Uint8Array(buffer);
 		filePathNameMapping.set(file.path, uniqueName);
@@ -233,29 +239,11 @@ export default async function export_canvas(
 		return uniqueName;
 	}
 
-	function getUniqueName(fileName: string, folder: string): string {
-		const dotIndex = fileName.lastIndexOf(".");
-		const hasExt = dotIndex > 0;
-		const stem = hasExt ? fileName.slice(0, dotIndex) : fileName;
-		const ext = hasExt ? fileName.slice(dotIndex) : "";
-
-		let candidate = fileName;
-		let counter = 2;
-
-		while (usedNames.has(`${folder}/${candidate.toLowerCase()}`)) {
-			candidate = `${stem}-${counter}${ext}`;
-			counter += 1;
-		}
-
-		usedNames.add(`${folder}/${candidate.toLowerCase()}`);
-		return candidate;
-	}
-
 	function queueNote(file: TFile, depth: number): string {
 		const existing = filePathNameMapping.get(file.path);
 		if (existing) return existing;
 
-		const uniqueName = getUniqueName(file.name, NOTES_FOLDER);
+		const uniqueName = getUniqueName(file.name, NOTES_FOLDER, usedNames);
 		filePathNameMapping.set(file.path, uniqueName);
 		filesToProcess.push({ file, newFileName: uniqueName, depth });
 		return uniqueName;
@@ -337,64 +325,6 @@ export default async function export_canvas(
 		if (seenMissing.has(key)) return;
 		seenMissing.add(key);
 		missing.push({ source, target });
-	}
-}
-
-function isMarkdownFile(filename: string): boolean {
-	return filename.toLowerCase().endsWith(".md");
-}
-
-function createCanvasPaths(canvasName: string, fileName: string, isAttachment: boolean): string {
-	const folder = isAttachment ? ATTACHMENT_FOLDER : NOTES_FOLDER
-	return `${canvasName}/${folder}/${fileName}`
-}
-
-function extractLinkTarget(original: string, isWiki: boolean): string {
-	if (isWiki) {
-		const openLen = original.startsWith("![[") ? 3 : 2;
-		const inner = original.slice(openLen, -2);
-		const pipeIndex = inner.indexOf("|");
-		return (pipeIndex !== -1 ? inner.slice(0, pipeIndex) : inner).trim();
-	}
-
-	const mdMatch = original.match(/^!?\[[^\]]*\]\((.+?)\)$/);
-	const matchedTarget = mdMatch?.[1];
-	if (!matchedTarget) return "";
-
-	let target = matchedTarget.trim();
-	if (target.startsWith("<") && target.endsWith(">")) {
-		target = target.slice(1, -1);
-	}
-	return safeDecodeURI(target);
-}
-
-function rewriteLink(original: string, newPath: string, subpath = ""): string {
-	const isWikiEmbed = original.startsWith("![[");
-	const isWiki = original.startsWith("[[") || isWikiEmbed;
-
-	if (isWiki) {
-		const open = isWikiEmbed ? "![[" : "[[";
-		const inner = original.slice(open.length, -2);
-		const pipeIndex = inner.indexOf("|");
-		const alias = pipeIndex !== -1 ? inner.slice(pipeIndex) : "";
-		return `${open}${newPath}${subpath}${alias}]]`;
-	}
-
-	const mdMatch = original.match(/^(!?\[[^\]]*\]\()(.+?)(\))$/);
-	if (mdMatch?.[1] !== undefined && mdMatch[3] !== undefined) {
-		const encodedTarget =
-			encodeURI(newPath) + (subpath ? encodeURI(safeDecodeURI(subpath)) : "");
-		return `${mdMatch[1]}${encodedTarget}${mdMatch[3]}`;
-	}
-
-	return original;
-}
-
-function safeDecodeURI(value: string): string {
-	try {
-		return decodeURI(value);
-	} catch {
-		return value;
 	}
 }
 
